@@ -1,0 +1,7 @@
+id=trust_my_certs
+name=Trust My Certs
+version=v1.0.0
+versionCode=1
+author=BlueFunny
+description=Inject custom CA certificates into the system trust store
+updateJson=https://raw.githubusercontent.com/BlueFunny19/TrustMyCerts/main/update.json
