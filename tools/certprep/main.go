@@ -39,13 +39,20 @@ func readInput(path string) ([]byte, error) {
 	return b, err
 }
 
-func parse(b []byte) (*x509.Certificate, error) {
+func parse(b []byte, androidDetails bool) (*x509.Certificate, error) {
 	trim := bytes.TrimSpace(b)
 	if bytes.HasPrefix(trim, []byte("-----BEGIN CERTIFICATE-----")) {
 		block, rest := pem.Decode(trim)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 ||
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
 			bytes.Count(trim, []byte("-----BEGIN ")) != 1 {
 			return nil, fmt.Errorf("expected exactly one certificate")
+		}
+		rest = bytes.TrimSpace(rest)
+		if len(rest) != 0 && (!androidDetails ||
+			(!bytes.HasPrefix(rest, []byte("Certificate:\n")) &&
+				!bytes.HasPrefix(rest, []byte("Certificate:\r\n"))) ||
+			bytes.Contains(rest, []byte("-----END "))) {
+			return nil, fmt.Errorf("unexpected text after certificate")
 		}
 		b = block.Bytes
 	}
@@ -74,7 +81,7 @@ func prepare(system, input, out, manifest string) error {
 		if err != nil {
 			return fmt.Errorf("cannot read custom CA %q: %w", name, err)
 		}
-		cert, err := parse(b)
+		cert, err := parse(b, certName.MatchString(name))
 		if err != nil || !cert.IsCA ||
 			(cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0) {
 			return fmt.Errorf("invalid custom CA %q (expected one PEM or DER CA certificate)", name)
@@ -98,7 +105,7 @@ func prepare(system, input, out, manifest string) error {
 			return fmt.Errorf("preserve original system entry %q: %w", name, err)
 		}
 		if certName.MatchString(name) {
-			original, err := parse(b)
+			original, err := parse(b, true)
 			// Preserve stock entries byte-for-byte even when this parser cannot read one.
 			if err == nil {
 				known[sha256.Sum256(original.Raw)] = true
