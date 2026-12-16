@@ -1,52 +1,52 @@
 # Trust My Certs
 
-Trust My Certs 是一个 Android root 模块，把你指定的 CA 证书加入系统信任库。直接放入 `.pem` 或 `.crt`，无需手动转换或计算文件名。
+[简体中文](README.zh.md)
 
-[下载模块](https://github.com/XiaoNetwork-Astral/TrustMyCerts/releases/latest) · [更新记录](https://github.com/XiaoNetwork-Astral/TrustMyCerts/releases)
+Trust My Certs is an Android root module that adds your chosen CA certificates to the system trust store. Drop in a `.pem` or `.crt` file without converting it or calculating its filename.
 
-## 快速开始
+## Quick start
 
-1. 从 Releases 下载 `trust-my-certs-v1.1.0.zip`，不要选 GitHub 自动生成的源码压缩包。
-2. 在 root 管理器里安装，重启后把 CA 证书放进 `/data/adb/trust_my_certs/cert/`。
-3. 在 Magisk 28.0+ 或带操作按钮的 KernelSU 里，打开模块卡片，点「执行」重新扫描。没这个按钮，或提示需要重启时，重启设备。
-4. 重新打开目标应用并发起新的 HTTPS 连接，确认它用上了新 CA。
+1. Download `trust-my-certs-v1.1.0.zip` from the repository's Releases tab. Do not use GitHub's source code archives.
+2. Install the module in your root manager and reboot. Put your CA certificates in `/data/adb/trust_my_certs/cert/`.
+3. On Magisk 28.0+ or KernelSU with an Action button, open the module card and tap **Action** to rescan. Reboot if the button is unavailable or the module asks you to reboot.
+4. Reopen the target app and make a new HTTPS connection to check that the app accepts the new CA.
 
-支持单张 PEM、DER CA，以及 Android 的哈希命名文件（如 `9a5ba575.0`，可带官方格式的证书说明）。模块生成独立副本，不改原文件，也不覆盖系统 CA。移除证书时，移走目录里的所有副本并重新扫描。
+Use one PEM or DER CA certificate per file. Android's hashed filenames (such as `9a5ba575.0`) also work, including the standard certificate details appended to these files. The module creates separate copies without changing your files or overwriting system CAs. To remove a certificate, remove all its copies from the input directory and rescan.
 
-**只导入你信任的 CA。** 多个应用可能接受它签发的证书。不要把私钥放入证书目录。
+**Only import CAs you trust.** Apps using the system trust store may accept certificates issued by these CAs. Do not put private keys in the certificate directory.
 
-## 支持范围
+## Compatibility
 
-目标为 Android 7–16（API 24–36），提供 Magisk、KernelSU 和 APatch 开机脚本；1.1.0 的挂载与重载尚未在 Android 真机验证。
+The module targets Android 7–16 (API 24–36) and includes boot scripts for Magisk, KernelSU, and APatch. The 1.1.0 mount and reload paths have not been verified on a physical Android device.
 
-模块只管理自己的挂载。旧版 Android 上会等 KernelSU 的模块挂载阶段结束再处理；不自动切换元模块，也不接管其他模块已直接挂载的 CA 目录。首次挂载可能仍要重启。使用独立信任库的应用不一定接受新增 CA。
+The module manages only its own mounts. On Android 7–13, it waits until KernelSU's module mount stage completes. It does not switch metamodules or take over a CA directory directly mounted by another module. The first mount may still require a reboot. Apps with their own trust stores may not accept newly added CAs.
 
-## 配置与排查
+## Configuration and troubleshooting
 
-配置文件：`/data/adb/trust_my_certs/config.sh`。
+Configuration file: `/data/adb/trust_my_certs/config.sh`.
 
 ```sh
 CUSTOM_CERT_DIR="/data/adb/trust_my_certs/cert"
 LOG_RETENTION=5
 ```
 
-自定义目录应在 `/data/adb/` 内，由 root 管理且其他用户不可写，不使用符号链接。升级会先备份配置和用户文件，再恢复默认配置；自定义过目录的用户需重新设置 `CUSTOM_CERT_DIR`。
+Custom directories must be under `/data/adb/`, owned by root, not writable by other users, and free of symlinks in the path. Upgrades back up configuration and user files before restoring the defaults. If you changed the input directory, set `CUSTOM_CERT_DIR` again after upgrading.
 
-日志在 `/data/adb/trust_my_certs/log/`。导入失败看 `boot.*` 或 `reload.*`；`boot-completed.*.log` 核对的是系统进程能否读取证书，不代表应用已信任。要停用挂载，在管理器中禁用模块后重启。
+Logs are in `/data/adb/trust_my_certs/log/`. For import failures, check `boot.*` or `reload.*`. The `boot-completed.*.log` check verifies that the system process can read the certificates, not that a particular app trusts them. To remove the module's mount, disable the module in your root manager and reboot.
 
-## 从源码构建
+## Build from source
 
-在 Linux 上准备 Go、Bash、zip 和 SHA-256 工具。测试还需要 OpenSSL 和 Python 3；手机无需安装 Go 或 OpenSSL。
+On Linux, install Go, Bash, zip, and SHA-256 tools. Tests also require OpenSSL and Python 3. The phone does not need Go or OpenSSL.
 
 ```sh
 sh tests/run.sh
 ./build.sh
 ```
 
-安装包在 `dist/`。CI 检查脚本、主机回归、四种架构的构建和 ZIP 校验。
+The module ZIP is written to `dist/`. CI checks scripts, runs host-side tests, builds for four architectures, and verifies the ZIP.
 
-## 致谢
+## Credits
 
-证书挂载思路参考了 [MoveCertificate](https://github.com/ys1231/MoveCertificate) 和 [adguardcert](https://github.com/AdguardTeam/adguardcert)，文件校验参考了 [LSPosed](https://github.com/LSPosed/LSPosed)。
+Certificate mounting was inspired by [MoveCertificate](https://github.com/ys1231/MoveCertificate) and [adguardcert](https://github.com/AdguardTeam/adguardcert). File verification was inspired by [LSPosed](https://github.com/LSPosed/LSPosed).
 
 [Apache License 2.0](LICENSE)
