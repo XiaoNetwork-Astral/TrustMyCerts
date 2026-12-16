@@ -1,0 +1,110 @@
+name: Publish TrustMyCerts 1.1.1 once
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-1-1-1-once.yml']
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'XiaoNetwork-Astral/TrustMyCerts' && github.event.before == 'e1bf99a466ef998dca1ce69627046c6959f6fa5e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: 'e1bf99a466ef998dca1ce69627046c6959f6fa5e'
+      RELEASE_TAG: '1.1.1'
+      RELEASE_ZIP: 'dist/trust-my-certs-v1.1.1.zip'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build and check the approved source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          grep -qx 'version=v1.1.1' module/module.prop
+          grep -qx 'versionCode=3' module/module.prop
+          ./build.sh
+          unzip -tq "$RELEASE_ZIP"
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          import os
+
+          files = {p.relative_to("module").as_posix() for p in Path("module").rglob("*") if p.is_file()}
+          files |= {"README.md", "LICENSE", *(f"bin/certprep-{abi}" for abi in ("arm", "arm64", "x86", "x86_64"))}
+          with ZipFile(os.environ["RELEASE_ZIP"]) as z:
+              names = [e.filename for e in z.infolist() if not e.is_dir()]
+              assert len(names) == len(set(names))
+              assert set(names) == files | {f"{f}.sha256" for f in files}
+              for f in files:
+                  assert z.read(f"{f}.sha256").strip() == sha256(z.read(f)).hexdigest().encode()
+          PY
+          sha256sum "$RELEASE_ZIP"
+      - name: Publish only after the release commit's CI passes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          conclusion=
+          for _ in {1..24}; do
+            conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/455947331/runs?head_sha=$RELEASE_COMMIT&event=push" --jq '.workflow_runs | first | .conclusion // empty')"
+            [[ -z "$conclusion" ]] || break
+            sleep 5
+          done
+          test "$conclusion" = success
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to modify it." >&2
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '[.[] | select(.ref == "refs/tags/1.1.1")] | length')" = 0
+          cat > "$RUNNER_TEMP/release-notes.md" <<'TRUSTMYCERTS_RELEASE_EOF'
+          [中文](#cn-v1.1.1) | [English](#en-v1.1.1)
+
+          <h3 id="cn-v1.1.1">体验优化</h3>
+
+          - 恢复按事件和时间命名的日志，精简输出，每类默认保留最近 5 份。
+          - 开机自检增加对 Zygote 证书目录的核对。
+
+          ### 问题修复
+
+          - 启动时即使没有自定义 CA，也会挂载原有系统证书。首次添加证书后可直接点「执行」重载。
+          - Android 14 及以上仅在 Conscrypt APEX 证书目录不存在或为空时回退到系统证书目录。
+          - 重载时从实际挂载目录读取 SELinux 标签，避免沿用备份目录的标签。
+
+          <h3 id="en-v1.1.1">Improvements</h3>
+
+          - Restore timestamped log filenames by event, reduce output, and keep the last five logs per event by default.
+          - Check the CA directory visible to Zygote at boot.
+
+          ### Bug Fixes
+
+          - Mount the stock CA store at boot even without custom CAs. Tap **Action** to load the first certificate without rebooting.
+          - On Android 14 and later, fall back to the system CA directory only when the Conscrypt APEX directory is missing or empty.
+          - Read the SELinux label from the mounted directory instead of the backup during reload.
+
+          Full Changelog: https://github.com/XiaoNetwork-Astral/TrustMyCerts/compare/1.1.0...1.1.1
+          TRUSTMYCERTS_RELEASE_EOF
+          gh release create "$RELEASE_TAG" "$RELEASE_ZIP" --repo "$GITHUB_REPOSITORY" \
+            --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+      - name: Verify public ZIP download without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$(basename "$RELEASE_ZIP")"
+          curl -q -fsSL --proto '=https' --retry 8 --retry-all-errors --retry-delay 5 --max-time 45 "$url" -o "$RUNNER_TEMP/public.zip"
+          cmp "$RELEASE_ZIP" "$RUNNER_TEMP/public.zip"
+          sha256sum "$RUNNER_TEMP/public.zip"
