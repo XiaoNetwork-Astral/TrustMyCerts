@@ -1,0 +1,156 @@
+name: Replace TrustMyCerts 1.1.1 ZIP once
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replace-1-1-1-zip-once.yml']
+
+permissions: {}
+
+jobs:
+  replace:
+    if: github.repository == 'XiaoNetwork-Astral/TrustMyCerts' && github.event.before == '1b0cf665e8d9918c0e8693af197d8315b6bd0df4' && github.event.created == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    env:
+      SOURCE: '1b0cf665e8d9918c0e8693af197d8315b6bd0df4'
+      TAG_SHA: 'e1bf99a466ef998dca1ce69627046c6959f6fa5e'
+      TAG: '1.1.1'
+      SHORT: '1b0cf66'
+      NAME: 'trust-my-certs-v1.1.1.zip'
+      RELEASE_ID: '484226659'
+      OLD_ID: '888483315'
+      OLD_DIGEST: 'sha256:1dd2416bade40aa9e9e8e43a6cde797b3f18cabf856571c9555aac24ddefb953'
+      CI: '49712252993'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Verify and replace only the expected release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          release="$api/releases/$RELEASE_ID"
+          asset="$api/releases/assets"
+          props="module/module.prop"
+          public="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          zip="dist/$NAME"
+          stage="trust-my-certs-v1.1.1-$SHORT-stage.zip"
+          backup="trust-my-certs-v1.1.1-$SHORT-backup.zip"
+          label="$NAME (build $SHORT; manual reinstall)"
+          jq_asset() { gh api "$asset/$1" --jq "$2"; }
+          patch_asset() { gh api "$asset/$1" --method PATCH -f "name=$2" > /dev/null; }
+          public_get() {
+            env -u GH_TOKEN -u GITHUB_TOKEN curl -q -fsSL --proto '=https'     --connect-timeout 10 --max-time 45 "$public/$1" -o "$RUNNER_TEMP/$1"
+          }
+          matches() {
+            local name=$1
+            for _ in {1..6}; do
+              if public_get "$name" && cmp -s "$zip" "$RUNNER_TEMP/$name"; then
+                sha256sum "$RUNNER_TEMP/$name"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Public bytes did not match the replacement ZIP: $name" >&2
+            return 1
+          }
+
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(gh api "$api/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_SHA"
+          test "$(gh api "$api/actions/runs/$CI" --jq '.head_sha + "/" + .conclusion')" = "$SOURCE/success"
+          test "$(gh api "$release" --jq '.tag_name + "/" + (.immutable|tostring) + "/" + (.draft|tostring) + "/" + (.prerelease|tostring)')" = "$TAG/false/false/false"
+          test "$(gh api "$release/assets" --jq 'length')" = 1
+          test "$(jq_asset "$OLD_ID" '.name + "/" + .digest + "/" + .state')" = "$NAME/$OLD_DIGEST/uploaded"
+          public_get "$NAME"
+          echo "$OLD_DIGEST" | sed "s|^sha256:||;s|$|  $RUNNER_TEMP/$NAME|" | sha256sum -c -
+          grep -qx 'version=v1.1.1' "$props"
+          grep -qx 'versionCode=3' "$props"
+          ./build.sh
+          unzip -tq "$zip"
+          unzip -p "$zip" module.prop | cmp "$props" -
+          python3 - "$zip" <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from sys import argv
+          from zipfile import ZipFile
+
+          files = {p.relative_to("module").as_posix() for p in Path("module").rglob("*") if p.is_file()}
+          files |= {"README.md", "LICENSE", *(f"bin/certprep-{abi}" for abi in ("arm", "arm64", "x86", "x86_64"))}
+          with ZipFile(argv[1]) as z:
+              names = [e.filename for e in z.infolist() if not e.is_dir()]
+              assert len(names) == len(set(names))
+              assert set(names) == files | {f"{f}.sha256" for f in files}
+              for f in files:
+                  assert z.read(f"{f}.sha256").strip() == sha256(z.read(f)).hexdigest().encode()
+          print(f"Verified {len(files)} payloads")
+          PY
+          sha256sum "$zip"
+          digest=$(sha256sum "$zip" | cut -d ' ' -f 1)
+          test "sha256:$digest" != "$OLD_DIGEST"
+
+          # Do not rename the old asset until the staged artifact has passed public checks.
+          # If promotion or verification fails, restore the exact old asset by its ID.
+          new_id=
+          swap_started=0
+          rollback() {
+            status=$?
+            if [ "$status" -eq 0 ]; then return; fi
+            set +e
+            if [ "$swap_started" -eq 1 ]; then
+              new_name=$(jq_asset "$new_id" .name)
+              case "$new_name" in
+                "$NAME") patch_asset "$new_id" "$stage" || { echo "Could not roll back the new name" >&2; return; } ;;
+                "$stage") ;;
+                *) echo "Cannot confirm the new asset state; preserved original backup" >&2; return ;;
+              esac
+              old_name=$(jq_asset "$OLD_ID" .name)
+              case "$old_name" in
+                "$backup") patch_asset "$OLD_ID" "$NAME" || { echo "Could not restore the old name" >&2; return; } ;;
+                "$NAME") ;;
+                *) echo "Cannot confirm the old asset state; did not delete anything" >&2; return ;;
+              esac
+            fi
+            if [ -z "$new_id" ]; then
+              new_id=$(gh api "$release/assets" --jq ".[] | select(.name == \"$stage\") | .id")
+            fi
+            if [ -n "$new_id" ] && [ "$(jq_asset "$new_id" .name)" = "$stage" ] &&
+               [ "$(jq_asset "$OLD_ID" .name)" = "$NAME" ]; then
+              gh api "$asset/$new_id" --method DELETE --silent
+            fi
+            return "$status"
+          }
+          trap rollback EXIT
+          trap 'exit 1' INT TERM HUP
+          cp "$zip" "$RUNNER_TEMP/$stage"
+          gh release upload "$TAG" "$RUNNER_TEMP/$stage" --repo "$GITHUB_REPOSITORY"
+          new_id=$(gh api "$release/assets" --jq ".[] | select(.name == \"$stage\") | .id")
+          case "$new_id" in ''|*[!0-9]*) exit 1 ;; esac
+          test "$new_id" != "$OLD_ID"
+          test "$(jq_asset "$new_id" '.digest + "/" + .state')" = "sha256:$digest/uploaded"
+          matches "$stage"
+
+          swap_started=1
+          patch_asset "$OLD_ID" "$backup"
+          gh api "$asset/$new_id" --method PATCH -f "name=$NAME" -f "label=$label" > /dev/null
+          test "$(jq_asset "$new_id" '.name + "/" + .digest + "/" + .label')" = "$NAME/sha256:$digest/$label"
+          matches "$NAME"
+          test "$(jq_asset "$OLD_ID" '.name + "/" + .digest')" = "$backup/$OLD_DIGEST"
+          # The promoted asset has the right name and has passed anonymous verification.
+          # Do not roll back a verified promotion after the old asset is deleted.
+          trap - EXIT
+          gh api "$asset/$OLD_ID" --method DELETE --silent
+          test "$(gh api "$release/assets" --jq 'length')" = 1
+          test "$(gh api "$api/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_SHA"
+          echo "Promoted asset $new_id from $SOURCE: sha256:$digest"
