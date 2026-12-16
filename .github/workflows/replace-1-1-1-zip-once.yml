@@ -9,9 +9,9 @@ permissions: {}
 
 jobs:
   replace:
-    if: github.repository == 'XiaoNetwork-Astral/TrustMyCerts' && github.event.before == '1b0cf665e8d9918c0e8693af197d8315b6bd0df4' && github.event.created == false
+    if: github.repository == 'XiaoNetwork-Astral/TrustMyCerts' && github.event.before == 'b2e6f67e9b0b32098a468e0394c5dbe0a952e09d' && github.event.created == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 14
     permissions:
       contents: write
       actions: read
@@ -52,7 +52,7 @@ jobs:
           jq_asset() { gh api "$asset/$1" --jq "$2"; }
           patch_asset() { gh api "$asset/$1" --method PATCH -f "name=$2" > /dev/null; }
           public_get() {
-            env -u GH_TOKEN -u GITHUB_TOKEN curl -q -fsSL --proto '=https'     --connect-timeout 10 --max-time 45 "$public/$1" -o "$RUNNER_TEMP/$1"
+            env -u GH_TOKEN -u GITHUB_TOKEN curl -q -fsSL --proto '=https'     --connect-timeout 10 --max-time 45 "$public/$1${2:-}" -o "$RUNNER_TEMP/$1"
           }
           matches() {
             local name=$1
@@ -73,7 +73,7 @@ jobs:
           test "$(gh api "$release" --jq '.tag_name + "/" + (.immutable|tostring) + "/" + (.draft|tostring) + "/" + (.prerelease|tostring)')" = "$TAG/false/false/false"
           test "$(gh api "$release/assets" --jq 'length')" = 1
           test "$(jq_asset "$OLD_ID" '.name + "/" + .digest + "/" + .state')" = "$NAME/$OLD_DIGEST/uploaded"
-          public_get "$NAME"
+          public_get "$NAME" "?verify-original=$GITHUB_RUN_ID"
           echo "$OLD_DIGEST" | sed "s|^sha256:||;s|$|  $RUNNER_TEMP/$NAME|" | sha256sum -c -
           grep -qx 'version=v1.1.1' "$props"
           grep -qx 'versionCode=3' "$props"
@@ -145,7 +145,16 @@ jobs:
           patch_asset "$OLD_ID" "$backup"
           gh api "$asset/$new_id" --method PATCH -f "name=$NAME" -f "label=$label" > /dev/null
           test "$(jq_asset "$new_id" '.name + "/" + .digest + "/" + .label')" = "$NAME/sha256:$digest/$label"
-          matches "$NAME"
+          # Check a fresh public address first, then wait for any old redirect to expire.
+          fresh="?verify-build=$GITHUB_RUN_ID"
+          public_get "$NAME" "$fresh"
+          cmp "$zip" "$RUNNER_TEMP/$NAME"
+          deadline=$((SECONDS + 385))
+          until public_get "$NAME" && cmp -s "$zip" "$RUNNER_TEMP/$NAME"; do
+            [ "$SECONDS" -lt "$deadline" ] || { echo "Canonical URL still serves mismatched bytes" >&2; exit 1; }
+            sleep 15
+          done
+          sha256sum "$RUNNER_TEMP/$NAME"
           test "$(jq_asset "$OLD_ID" '.name + "/" + .digest')" = "$backup/$OLD_DIGEST"
           # The promoted asset has the right name and has passed anonymous verification.
           # Do not roll back a verified promotion after the old asset is deleted.
