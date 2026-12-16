@@ -95,6 +95,7 @@ func prepare(system, input, out, manifest string) error {
 	}
 	occupied := make(map[string]bool)
 	known := make(map[[sha256.Size]byte]bool)
+	systemCount := 0
 	for _, entry := range entries {
 		name := entry.Name()
 		b, err := readInput(filepath.Join(system, name))
@@ -106,6 +107,9 @@ func prepare(system, input, out, manifest string) error {
 			// Preserve stock entries byte-for-byte even when this parser cannot read one.
 			if err == nil {
 				known[sha256.Sum256(original.Raw)] = true
+				if original.IsCA {
+					systemCount++
+				}
 			}
 		}
 		if err := os.WriteFile(filepath.Join(out, name), b, 0644); err != nil {
@@ -137,7 +141,12 @@ func prepare(system, input, out, manifest string) error {
 		occupied[name], known[id] = true, true
 		fmt.Fprintf(&records, "%x %s\n", sha256.Sum256(pemBytes), name)
 	}
-	return os.WriteFile(manifest, []byte(records.String()), 0600)
+	if err := os.WriteFile(manifest, []byte(records.String()), 0600); err != nil {
+		return err
+	}
+	// Report only parsed stock CA entries, not unrelated files copied alongside them.
+	_, err = fmt.Println(systemCount)
+	return err
 }
 
 // A shell existence test also returns false for permission and lookup errors.

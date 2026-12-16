@@ -191,10 +191,12 @@ if [ "$(getenforce)" = Enforcing ]; then
 else
     context=
 fi
-if ! reason=$("$MODDIR/bin/certprep" "$baseline" "$CUSTOM_CERT_DIR" "$stage/cacerts" "$stage/manifest" 2>&1); then
-    fail "Cannot prepare CA files: ${reason:-certprep failed}. Store unchanged."
+if ! system_count=$("$MODDIR/bin/certprep" "$baseline" "$CUSTOM_CERT_DIR" "$stage/cacerts" "$stage/manifest" 2>&1); then
+    fail "Cannot prepare CA files: ${system_count:-certprep failed}. Store unchanged."
 fi
-count=$(awk 'END {print NR}' "$stage/manifest") || fail "Cannot read candidate manifest."
+case "$system_count" in ''|*[!0-9]*) fail "Cannot determine system CA count." ;; esac
+custom_count=$(awk 'END {print NR}' "$stage/manifest") || fail "Cannot read candidate manifest."
+counts="CAs: system=$system_count custom=$custom_count total=$((system_count + custom_count))"
 if [ -f "$active" ]; then
     if [ "$mode" = reload ] && ! verify_view; then
         fail "System CA view could not be verified; keep existing mounts and reboot."
@@ -248,7 +250,7 @@ else
     mounted_alias=
 fi
 if [ "$mode" = reload ]; then
-    say "OK: Reloaded $target; $count custom CA(s). Reopen affected apps."
+    say "OK: Reloaded $target; $counts. Reopen affected apps."
 else
-    say "OK: Mounted $target; $count custom CA(s)."
+    say "OK: Mounted $target; $counts."
 fi

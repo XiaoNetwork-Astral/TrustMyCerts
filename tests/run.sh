@@ -23,7 +23,8 @@ openssl x509 -in 2.pem -outform DER -out input/b.crt
 cp 1.pem input/c.crt
 cp 0.pem "input/$hash.0"
 sha256sum input/* stock/* > before
-./certprep stock input out manifest
+system_count=$(./certprep stock input out manifest)
+[ "$system_count" = 1 ]
 sha256sum -c before
 cmp "stock/$hash.0" "out/$hash.0"
 [ "$(wc -l < manifest)" -eq 2 ]
@@ -31,7 +32,8 @@ cmp "stock/$hash.0" "out/$hash.0"
 [ "$(openssl x509 -in "out/$hash.1" -noout -serial)" = serial=02 ]
 [ "$(openssl x509 -in "out/$hash.2" -noout -serial)" = serial=03 ]
 mkdir out2
-./certprep stock input out2 manifest2
+system_count=$(./certprep stock input out2 manifest2)
+[ "$system_count" = 1 ]
 cmp manifest manifest2
 cmp "out/$hash.1" "out2/$hash.1"
 # The same CA may also be supplied in a correctly named hash file.
@@ -40,7 +42,8 @@ mkdir legacy legacy-out
     cat 1.pem
     openssl x509 -in 1.pem -noout -text -fingerprint
 } > "legacy/$hash.9"
-./certprep stock legacy legacy-out legacy-manifest
+system_count=$(./certprep stock legacy legacy-out legacy-manifest)
+[ "$system_count" = 1 ]
 test -f "legacy-out/$hash.1"
 cmp 1.pem "legacy-out/$hash.1"
 cat 1.key >> "legacy/$hash.9"
@@ -81,7 +84,10 @@ if ./certprep empty empty candidate invalid-manifest 2>/dev/null; then
 fi
 test ! -e invalid-manifest
 cp 0.pem stock/extra-entry
-./certprep stock empty candidate empty-manifest
+cp 1.pem "stock/$hash.1"
+cp 2.pem stock/.hidden
+system_count=$(./certprep stock empty candidate empty-manifest)
+[ "$system_count" = 2 ]
 [ -f empty-manifest ]
 [ ! -s empty-manifest ]
 diff -r stock candidate

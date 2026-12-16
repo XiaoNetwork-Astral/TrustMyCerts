@@ -173,7 +173,8 @@ def exercise(base, api, layout):
     assert contents(target) == stock and not target.is_symlink()
     run("post-fs-data", fail=True, error="publish")
     assert contents(target) == stock and not target.is_symlink()
-    assert "0 custom" in run("post-mount" if api == 33 else "post-fs-data")
+    boot = run("post-mount" if api == 33 else "post-fs-data")
+    assert boot.endswith(f" INF OK: Mounted {target}; CAs: system=1 custom=0 total=1.\n")
     assert len(list(logs.glob("post-fs-data.*.log"))) == 2
     original_mount = mountinfo.read_text()
     assert target.is_symlink() and contents(target) == stock and str(target) in original_mount
@@ -182,12 +183,29 @@ def exercise(base, api, layout):
     assert "zygote64 sees a different" in run("service", fail=True, error="mismatch")
     shutil.copy2(CUSTOM_CERT, source_dir / "added.pem")
     before = attempts.read_text()
-    assert "1 custom" in run("action", error="mount")
+
+    def check_reload(custom, **kwargs):
+        msg = run("action", **kwargs)
+        assert msg.endswith(
+            f" INF OK: Reloaded {target}; CAs: system=1 custom={custom} total={1 + custom}. Reopen affected apps.\n"
+        ), msg
+
+    check_reload(1, error="mount")
     first = contents(target)
     assert set(first) - set(stock) == {f"{HASH}.1"}
     assert all(first[name] == data for name, data in stock.items())
     assert "1 custom" in run("service")
     assert len(list(logs.glob("boot-completed.*.log"))) == 2
+    shutil.copy2(CUSTOM_CERT, source_dir / "duplicate.pem")
+    shutil.copy2(STOCK_CERT, source_dir / "system.pem")
+    check_reload(1)
+    assert contents(target) == first
+    shutil.copy2(REPLACEMENT_CERT, source_dir / "extra.pem")
+    check_reload(2)
+    (source_dir / "extra.pem").unlink()
+    check_reload(1)
+    (source_dir / "duplicate.pem").unlink()
+    (source_dir / "system.pem").unlink()
     shutil.copy2(REPLACEMENT_CERT, source_dir / "added.pem")
     mountinfo.write_text(original_mount + f"2 0 x x {target}/{HASH}.1\n")
     run("action", fail=True)
@@ -195,7 +213,7 @@ def exercise(base, api, layout):
     mountinfo.write_text(original_mount)
     run("action", fail=True, error="publish", same_second=True)
     assert contents(target) == first and mountinfo.read_text() == original_mount
-    run("action")
+    check_reload(1)
     assert contents(target) != first and mountinfo.read_text() == original_mount
     (source_dir / "bad.crt").write_text("invalid")
     replacement = contents(target)
@@ -203,7 +221,7 @@ def exercise(base, api, layout):
     assert contents(target) == replacement
     for path in source_dir.iterdir():
         path.unlink()
-    assert "0 custom" in run("action")
+    check_reload(0)
     assert contents(target) == stock and mountinfo.read_text() == original_mount
     assert attempts.read_text() == before and target.stat().st_ino == identity
     assert len(list(logs.glob("reload.*.log"))) == 2
