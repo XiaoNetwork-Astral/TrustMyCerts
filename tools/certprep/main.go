@@ -88,10 +88,7 @@ func prepare(system, input, out, manifest string) error {
 		}
 		custom = append(custom, cert)
 	}
-	// No custom certificates: do not construct or mount a replacement.
-	if len(custom) == 0 {
-		return os.WriteFile(manifest, nil, 0600)
-	}
+	// Empty input still needs a validated stock copy for the first hot reload.
 	entries, err := os.ReadDir(system)
 	if err != nil {
 		return fmt.Errorf("read original system certificate store: %w", err)
@@ -143,7 +140,34 @@ func prepare(system, input, out, manifest string) error {
 	return os.WriteFile(manifest, []byte(records.String()), 0600)
 }
 
+// A shell existence test also returns false for permission and lookup errors.
+// Only a missing or successfully enumerated empty APEX permits the legacy store.
+func selectStore(apex, legacy string) (string, error) {
+	if _, err := os.Lstat(apex); os.IsNotExist(err) {
+		return legacy, nil
+	} else if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(apex)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) == 0 {
+		return legacy, nil
+	}
+	return apex, nil
+}
+
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "--select-store" {
+		store, err := selectStore(os.Args[2], os.Args[3])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store)
+		return
+	}
 	if len(os.Args) != 5 {
 		fmt.Fprintln(os.Stderr, "usage: certprep ORIGINAL INPUT STAGING MANIFEST")
 		os.Exit(2)

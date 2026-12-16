@@ -41,6 +41,7 @@ extract post-mount.sh
 extract service.sh
 extract action.sh
 extract apply.sh
+extract runtime.sh
 mkdir -p "$MODPATH/bin" || abort "Cannot create module binary directory"
 extract "bin/certprep-$certprep_abi" bin certprep
 

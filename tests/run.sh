@@ -75,8 +75,15 @@ mkfifo bad/z.crt
 expect_failure stock
 rm -f bad/z.crt
 expect_failure empty
+if ./certprep empty empty candidate invalid-manifest 2>/dev/null; then
+    echo 'empty stock store unexpectedly succeeded with empty input' >&2
+    exit 1
+fi
+test ! -e invalid-manifest
+cp 0.pem stock/extra-entry
 ./certprep stock empty candidate empty-manifest
+[ -f empty-manifest ]
 [ ! -s empty-manifest ]
-[ -z "$(ls -A candidate)" ]
+diff -r stock candidate
 python3 "$root/tests/test_apply.py" certprep 0.pem 1.pem 2.pem
 printf '%s\n' 'PASS: input preservation, OpenSSL hash, collisions, deduplication, PEM/DER, fail-closed input, repeatability, and empty input'

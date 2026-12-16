@@ -5,31 +5,16 @@ umask 077
 BASE_DIR=/data/adb/trust_my_certs
 LOG_DIR="$BASE_DIR/log"
 USER_CONFIG="$BASE_DIR/config.sh"
-LOG_RETENTION=5
+. "${0%/*}/runtime.sh"
 
 if [ -f "$USER_CONFIG" ] && [ ! -L "$USER_CONFIG" ] && [ "$(stat -c '%u:%a' "$USER_CONFIG" 2>/dev/null)" = 0:600 ]; then
     . "$USER_CONFIG"
 fi
-case "$LOG_RETENTION" in
-    ''|*[!0-9]*) LOG_RETENTION=5 ;;
-esac
-[ "$LOG_RETENTION" -ge 1 ] 2>/dev/null || LOG_RETENTION=1
-
 [ -d "$BASE_DIR" ] && [ ! -L "$BASE_DIR" ] &&
     [ "$(stat -c '%u:%a' "$BASE_DIR" 2>/dev/null)" = 0:700 ] || exit 1
 [ ! -L "$LOG_DIR" ] || exit 1
 mkdir -p "$LOG_DIR" || exit 1
-LOG_FILE="$LOG_DIR/boot-completed.$(date '+%Y%m%d-%H%M%S').log"
-: > "$LOG_FILE" || exit 1
-
-find "$LOG_DIR" -maxdepth 1 -type f -name 'boot-completed.*.log' 2>/dev/null \
-| sort -r \
-| awk -v keep="$LOG_RETENTION" 'NR > keep' \
-| while IFS= read -r old; do
-    rm -f "$old"
-done
-
-log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG_FILE"; }
+open_log boot-completed || exit 1
 
 # All supported managers offer late_start service, but only some offer a boot-completed hook.
 attempts=0
@@ -53,8 +38,8 @@ if [ -d "$SCAN_LOCK" ]; then
     log "WRN UNKNOWN: certificate application in progress"
     exit 0
 fi
-if [ ! -s "$MANIFEST" ]; then
-    log "INF SKIP: no applied custom certificate manifest"
+if [ ! -f "$MANIFEST" ]; then
+    log "WRN No applied CA store; check the startup log."
     exit 0
 fi
 
@@ -62,22 +47,33 @@ api=$(getprop ro.build.version.sdk)
 case "$api" in
     ''|*[!0-9]*) log "WRN UNKNOWN: Android API level not available"; exit 0 ;;
 esac
-if [ "$api" -le 33 ]; then
-    target=/system/etc/security/cacerts
-else
-    target=/apex/com.android.conscrypt/cacerts
-fi
+target=$(select_store "$api") || { log "ERR Cannot access the system CA directory."; exit 1; }
+live="$BASE_DIR/run/$boot_id/live"
+before=$(path_id "$MANIFEST") || { log "ERR Cannot inspect manifest."; exit 1; }
 
-pids=$(pidof system_server 2>/dev/null) || pids=
-sys_pid=${pids%% *}
-case "$sys_pid" in
-    ''|*[!0-9]*) log "WRN UNKNOWN: system_server PID not available"; exit 0 ;;
-esac
-target_view="/proc/$sys_pid/root$target"
-if [ ! -d "$target_view" ] || [ ! -r "$target_view" ] || [ ! -x "$target_view" ]; then
-    log "WRN UNKNOWN: cannot inspect $target through system_server (pid $sys_pid)"
-    exit 0
-fi
+# Compare views read-only. A visible CA file does not imply application trust.
+views=
+for process in system_server zygote zygote64; do
+    pids=$(pidof "$process" 2>/dev/null) || pids=
+    if [ -z "$pids" ]; then
+        [ "$process" != system_server ] && continue
+        log "WRN UNKNOWN: system_server unavailable."
+        exit 0
+    fi
+    for pid in $pids; do
+        view="/proc/$pid/root$target"
+        if [ ! -r "$view" ] || [ ! -x "$view" ]; then
+            log "WRN UNKNOWN: cannot inspect $target through $process."
+            exit 0
+        fi
+        if ! same_dir "$view" "$live"; then
+            log "ERR $process sees a different $target; check conflicting mounts."
+            exit 1
+        fi
+        if [ "$process" = system_server ]; then target_view="$view"; fi
+    done
+    views="${views:+$views,}$process"
+done
 
 valid_entry() {
     [ "${#1}" -eq 64 ] || return 1
@@ -89,32 +85,29 @@ valid_entry() {
 }
 
 ok=0
-failed=0
+invalid=0
+missing=0
+mismatch=0
 if ! while read -r expected name extra || [ -n "$expected$name$extra" ]; do
     if ! valid_entry "$expected" "$name" "$extra"; then
-        log "ERR malformed manifest entry"
-        failed=$((failed + 1))
-        continue
-    fi
-    if [ ! -f "$target_view/$name" ]; then
-        log "ERR MISS: an imported certificate is not visible"
-        failed=$((failed + 1))
-        continue
-    fi
-    if actual=$(sha256sum 2>/dev/null < "$target_view/$name") && [ "${actual%% *}" = "$expected" ]; then
+        invalid=$((invalid + 1))
+    elif [ ! -f "$target_view/$name" ]; then
+        missing=$((missing + 1))
+    elif actual=$(sha256sum 2>/dev/null < "$target_view/$name") && [ "${actual%% *}" = "$expected" ]; then
         ok=$((ok + 1))
     else
-        log "ERR MISMATCH OR UNREADABLE: imported certificate"
-        failed=$((failed + 1))
+        mismatch=$((mismatch + 1))
     fi
 done < "$MANIFEST"; then
     log "WRN UNKNOWN: cannot read the applied manifest"
     exit 0
 fi
-if [ -d "$SCAN_LOCK" ] || { [ "$ok" -eq 0 ] && [ "$failed" -eq 0 ]; }; then
-    log "WRN UNKNOWN: applied state changed during verification or has no entries"
+if [ -d "$SCAN_LOCK" ] || [ "$(path_id "$MANIFEST")" != "$before" ]; then
+    log "WRN UNKNOWN: certificate state changed during verification"
     exit 0
 fi
-
-log "INF system_server view: $ok visible with matching bytes, $failed failed; TLS trust not tested"
-[ "$failed" -eq 0 ]
+if [ "$((invalid + missing + mismatch))" -ne 0 ]; then
+    log "ERR $target: $invalid invalid entries, $missing missing, $mismatch changed or unreadable."
+    exit 1
+fi
+log "INF $target visible to $views; $ok custom CA(s) verified."
