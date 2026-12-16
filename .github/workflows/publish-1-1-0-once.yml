@@ -1,0 +1,123 @@
+name: Publish TrustMyCerts 1.1.0 once
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-1-1-0-once.yml']
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'XiaoNetwork-Astral/TrustMyCerts' && github.event.before == '48107ca3c5e5cf5b122f0ed7e7256f8c0cb0dbf5'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: '48107ca3c5e5cf5b122f0ed7e7256f8c0cb0dbf5'
+      RELEASE_TAG: '1.1.0'
+      RELEASE_ZIP: 'dist/trust-my-certs-v1.1.0.zip'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build and check the approved source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          grep -qx 'version=v1.1.0' module/module.prop
+          grep -qx 'versionCode=2' module/module.prop
+          ./build.sh
+          unzip -tq "$RELEASE_ZIP"
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          import os
+
+          files = {p.relative_to("module").as_posix() for p in Path("module").rglob("*") if p.is_file()}
+          files |= {"README.md", "LICENSE", *(f"bin/certprep-{abi}" for abi in ("arm", "arm64", "x86", "x86_64"))}
+          with ZipFile(os.environ["RELEASE_ZIP"]) as z:
+              names = [e.filename for e in z.infolist() if not e.is_dir()]
+              assert len(names) == len(set(names))
+              assert set(names) == files | {f"{f}.sha256" for f in files}
+              for f in files:
+                  assert z.read(f"{f}.sha256").strip() == sha256(z.read(f)).hexdigest().encode()
+          PY
+          sha256sum "$RELEASE_ZIP"
+      - name: Publish only after the release commit's CI passes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          conclusion=
+          for _ in {1..24}; do
+            conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/455947331/runs?head_sha=$RELEASE_COMMIT&event=push" --jq '.workflow_runs | first | .conclusion // empty')"
+            [[ -z "$conclusion" ]] || break
+            sleep 5
+          done
+          test "$conclusion" = success
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to modify it." >&2
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/release-notes.md" <<'TRUSTMYCERTS_RELEASE_EOF'
+          [中文](#cn-v1.1.0) | [English](#en-v1.1.0)
+          
+          <h3 id="cn-v1.1.0">新增功能</h3>
+          
+          - 支持直接导入 PEM、DER CA 证书，自动生成 Android 所需的文件名，不改动原文件。
+          - 支持通过 Magisk 28.0+ 和 KernelSU 模块卡片的「执行」按钮重新扫描证书。
+          
+          ### 体验优化
+          
+          - 相同证书自动去重，同哈希的不同证书分配不同编号，不覆盖系统 CA。
+          - 重载复用已有挂载；KernelSU 在 Android 7–13 上等待模块挂载阶段结束后再处理证书。
+          - 开机自检从 `system_server` 的视角核对已导入的证书。
+          
+          ### 问题修复
+          
+          - 兼容 PEM 后附证书说明的 Android 官方格式 `.0` 文件。
+          - 没有新增 CA 时不创建挂载；准备失败或目标已有其他挂载时保留原状。
+          - 安装时先验证并备份，再替换默认配置。
+          - 修正 1.0.0 的下载链接标签。
+          
+          ### 其他变更
+          
+          - 添加 GitHub Actions，检查脚本、回归测试、四种架构构建和 ZIP 校验。
+          
+          <h3 id="en-v1.1.0">New Features</h3>
+          
+          - Import PEM and DER CA certificates directly and generate Android-compatible filenames without touching the originals.
+          - Rescan certificates using the module Action button in Magisk 28.0+ and KernelSU.
+          
+          ### Improvements
+          
+          - Deduplicate certificates and assign distinct indices on hash collisions without overwriting system CAs.
+          - Reload through the existing mount. On Android 7–13, wait for KernelSU's module mount stage before applying changes.
+          - Verify imported certificates from the `system_server` view after boot.
+          
+          ### Bug Fixes
+          
+          - Accept Android-style `.0` files with certificate details appended after the PEM block.
+          - Avoid mounting when there are no new CAs. Leave the existing store intact when preparation fails or another mount owns the target.
+          - Verify files and back up existing settings before replacing the defaults.
+          - Correct the tag in the 1.0.0 download URL.
+          
+          ### Chores
+          
+          - Add GitHub Actions checks for scripts, regression tests, four architecture builds, and ZIP integrity.
+          
+          Full Changelog: https://github.com/XiaoNetwork-Astral/TrustMyCerts/compare/1.0.0...1.1.0
+          TRUSTMYCERTS_RELEASE_EOF
+          gh release create "$RELEASE_TAG" "$RELEASE_ZIP" --repo "$GITHUB_REPOSITORY" \
+            --target "$RELEASE_COMMIT" --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
