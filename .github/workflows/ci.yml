@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Check shell scripts
+        shell: bash
+        run: |
+          bash -n build.sh
+          shellcheck --severity=warning build.sh
+          sh -n module/META-INF/com/google/android/update-binary
+          find module -name '*.sh' -exec sh -c 'for script; do sh -n "$script" || exit; done' sh '{}' +
+          find module -name '*.sh' -exec shellcheck --shell=sh --severity=warning '{}' +
+      - name: Run host regression tests
+        run: bash tests/run.sh
+      - name: Build module ZIP
+        run: ./build.sh
+      - name: Verify ZIP manifest and checksums
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          config = dict(
+              line.split("=", 1)
+              for line in Path("module/module.prop").read_text().splitlines()
+              if "=" in line and not line.startswith("#")
+          )
+          archive = Path("dist") / f"trust-my-certs-{config['version']}.zip"
+          source_files = {
+              path.relative_to("module").as_posix()
+              for path in Path("module").rglob("*")
+              if path.is_file()
+          }
+          expected = source_files | {
+              "LICENSE", "README.md", "module.prop", "data/config.sh",
+              "customize.sh", "verify.sh", "apply.sh", "action.sh",
+              "post-fs-data.sh", "post-mount.sh", "service.sh",
+              "META-INF/com/google/android/update-binary",
+              "META-INF/com/google/android/updater-script",
+              *(f"bin/certprep-{abi}" for abi in ("arm", "arm64", "x86", "x86_64")),
+          }
+          expected_entries = expected | {f"{name}.sha256" for name in expected}
+          with ZipFile(archive) as package:
+              names = [entry.filename for entry in package.infolist() if not entry.is_dir()]
+              if len(set(names)) != len(names):
+                  raise SystemExit(f"{archive}: duplicate archive entries")
+              missing, extra = expected_entries - set(names), set(names) - expected_entries
+              if missing or extra:
+                  raise SystemExit(f"{archive}: missing={sorted(missing)}, extra={sorted(extra)}")
+              for name in sorted(expected):
+                  if package.read(f"{name}.sha256").strip() != sha256(package.read(name)).hexdigest().encode():
+                      raise SystemExit(f"{archive}: SHA256 mismatch: {name}")
+          print(f"{archive}: verified {len(expected)} payload files")
+          PY

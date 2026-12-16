@@ -1,0 +1,242 @@
+#!/system/bin/sh
+# shellcheck disable=SC1090
+
+set -u
+umask 077
+
+MODDIR=${0%/*}
+mode=${1:-}
+BASE_DIR=/data/adb/trust_my_certs
+CUSTOM_CERT_DIR="$BASE_DIR/cert"
+LOG_RETENTION=5
+SYSTEM_DIR=/system/etc/security/cacerts
+APEX_DIR=/apex/com.android.conscrypt/cacerts
+DEFAULT_CONTEXT=u:object_r:system_security_cacerts_file:s0
+LOG=
+
+say() {
+    [ -z "$LOG" ] || printf '%s\n' "$*" >> "$LOG"
+    [ "$mode" != reload ] || printf '%s\n' "$*"
+}
+fail() { say "ERROR: $*"; exit 1; }
+
+# Paths consumed by root may not cross writable or symlinked ancestors.
+safe_dir() (
+    case "$1" in /data/adb|/data/adb/*) ;; *) exit 1 ;; esac
+    set -f
+    IFS=/
+    # shellcheck disable=SC2086
+    set -- ${1#/data/adb}
+    path=/data/adb
+    [ -d "$path" ] && [ ! -L "$path" ] || exit 1
+    [ "$(stat -c '%u:%a' "$path")" = 0:700 ] || exit 1
+    for part do
+        case "$part" in '') continue ;; .|..) exit 1 ;; esac
+        path="$path/$part"
+        [ -d "$path" ] && [ ! -L "$path" ] || exit 1
+        attrs=$(stat -c '%u:%a' "$path") || exit 1
+        case "$attrs" in 0:[0-7][0-7][0-7]|0:[0-7][0-7][0-7][0-7]) ;; *) exit 1 ;; esac
+        perms=${attrs#*:}
+        [ "$((0$perms & 022))" -eq 0 ] || exit 1
+    done
+)
+secure_child() {
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then mkdir -m 0700 "$1" || return 1; fi
+    safe_dir "$1"
+}
+
+case "$mode" in boot|reload) ;; *) exit 2 ;; esac
+secure_child "$BASE_DIR" || fail "Unsafe module data directory."
+if [ -e "$BASE_DIR/config.sh" ] || [ -L "$BASE_DIR/config.sh" ]; then
+    [ -f "$BASE_DIR/config.sh" ] && [ ! -L "$BASE_DIR/config.sh" ] ||
+        fail "Unsafe config file."
+    attrs=$(stat -c '%u:%a' "$BASE_DIR/config.sh") || fail "Cannot inspect config."
+    case "$attrs" in 0:600|0:640|0:644|0:400|0:440|0:444) ;; *) fail "Unsafe config permissions." ;; esac
+    . "$BASE_DIR/config.sh" || fail "Cannot read config."
+fi
+case "$LOG_RETENTION" in ''|*[!0-9]*) LOG_RETENTION=5 ;; esac
+[ "$LOG_RETENTION" -ge 1 ] 2>/dev/null || LOG_RETENTION=5
+secure_child "$BASE_DIR/log" && secure_child "$BASE_DIR/run" || fail "Unsafe runtime directory."
+LOG=$(mktemp "$BASE_DIR/log/$mode.XXXXXXXX") || fail "Cannot open log."
+bootid=$(cat /proc/sys/kernel/random/boot_id) || fail "Cannot identify this boot."
+case "$bootid" in ''|*[!0-9a-f-]*) fail "Invalid boot ID." ;; esac
+work="$BASE_DIR/run/$bootid"
+secure_child "$work" || fail "Unsafe boot state directory."
+# Scope the actual lock to this kernel boot. A stale lock cannot block the next boot.
+lock="$work/lock"
+mkdir "$lock" || fail "Another certificate update is running; if interrupted, reboot."
+stage=
+mounted_primary=
+mounted_alias=
+prior_manifest=
+cleanup() {
+    if [ -n "$prior_manifest" ] && [ "$(id "$active")" = "$prior_manifest" ]; then
+        rollback_entries
+    fi
+    if [ -n "$mounted_alias" ]; then undo_bind "$mounted_alias" || say "ERROR: Alias rollback failed; reboot."; fi
+    if [ -n "$mounted_primary" ]; then undo_bind "$mounted_primary" || say "ERROR: Mount rollback failed; reboot."; fi
+    [ -z "$stage" ] || rm -rf "$stage"
+    rmdir "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$mode" = boot ]; then
+    for previous in "$BASE_DIR/run/"????????-????-????-????-????????????; do
+        [ "$previous" != "$work" ] && [ -d "$previous" ] && [ ! -L "$previous" ] || continue
+        rm -rf "$previous"
+    done
+fi
+# Keep at most the configured number of logs in each category.
+find "$BASE_DIR/log" -maxdepth 1 -type f -name "$mode.*" -print0 |
+    xargs -0 -r ls -1t -- | awk -v keep="$LOG_RETENTION" 'NR > keep' |
+    while IFS= read -r old; do rm -f "$old"; done
+
+api=$(getprop ro.build.version.sdk)
+case "$api" in ''|*[!0-9]*) fail "Unknown Android API." ;; esac
+[ -r /proc/self/mountinfo ] || fail "Cannot inspect ownership of CA mounts."
+target="$SYSTEM_DIR"
+[ "$api" -le 33 ] || target="$APEX_DIR"
+[ -d "$target" ] || fail "No system CA directory; no mount changed."
+if [ "$CUSTOM_CERT_DIR" = "$BASE_DIR/cert" ]; then secure_child "$CUSTOM_CERT_DIR" || fail "Unsafe input."; fi
+safe_dir "$CUSTOM_CERT_DIR" || fail "The CA input and all ancestors must be root-owned, non-writable by others and not symlinks."
+stage=$(mktemp -d "$work/stage.XXXXXXXX") || fail "Cannot create staging directory."
+mkdir "$stage/cacerts" "$stage/backup" || fail "Cannot prepare staging."
+live="$work/live"
+stock="$work/stock"
+active="$work/applied"
+id() { stat -L -c '%d:%i' "$1" 2>/dev/null; }
+same_dir() {
+    [ -d "$1" ] && [ -d "$2" ] &&
+        first=$(id "$1") && second=$(id "$2") && [ "$first" = "$second" ];
+}
+mounted_at() {
+    awk -v p="$1" '$5 == p { found = 1 } END { exit !found }' /proc/self/mountinfo
+}
+undo_bind() {
+    same_dir "$1" "$live" && mounted_at "$1" && umount "$1"
+}
+label_store() {
+    chmod 0755 "$1" && find "$1" -maxdepth 1 -type f -exec chmod 0644 {} + || return 1
+    if [ "$(getenforce)" = Enforcing ]; then
+        chcon -R "$context" "$1" || return 1
+    fi
+}
+system_pid() { pidof system_server | awk '{print $1}'; }
+verify_view() {
+    pid=$(system_pid)
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    same_dir "/proc/$pid/root$target" "$live"
+}
+apply_in_place() {
+    # Do not rebind mounts on hot reload: existing views can keep the same directory.
+    # Back up every affected file before editing; rollback touches only these CA entries.
+    : > "$stage/affected" || return 1
+    for list in "$active" "$stage/manifest"; do
+        [ -f "$list" ] || return 1
+        awk '{print $2}' "$list" >> "$stage/affected" || return 1
+    done
+    sort -u "$stage/affected" > "$stage/changes" || return 1
+    while IFS= read -r name; do
+        case "$name" in ''|*[!0-9a-f.]*) return 1 ;; esac
+        if [ -e "$live/$name" ]; then
+            # A hard link preserves the existing SELinux label for rollback.
+            ln "$live/$name" "$stage/backup/$name" || return 1
+        fi
+    done < "$stage/changes"
+    prior_manifest=$(id "$active") || return 1
+    changed=0
+    while IFS= read -r name; do
+        if [ -f "$stage/cacerts/$name" ]; then
+            mv -f "$stage/cacerts/$name" "$live/$name" || { changed=1; break; }
+        else
+            rm -f "$live/$name" || { changed=1; break; }
+        fi
+    done < "$stage/changes"
+    if [ "$changed" = 0 ] && mv -f "$stage/manifest" "$active"; then
+        prior_manifest=
+        return 0
+    fi
+    return 1
+}
+
+rollback_entries() {
+    while IFS= read -r name; do
+        if [ -e "$stage/backup/$name" ]; then
+            mv -f "$stage/backup/$name" "$live/$name" || say "ERROR: Cannot restore prior certificate; reboot."
+        else
+            rm -f "$live/$name" || say "ERROR: Cannot remove new certificate; reboot."
+        fi
+    done < "$stage/changes"
+}
+
+if [ -f "$active" ]; then
+    same_dir "$target" "$live" && mounted_at "$target" ||
+        fail "This view does not own the CA mount; keep existing mounts and reboot."
+    baseline="$stock"
+else
+    baseline="$target"
+fi
+baseline_id=$(id "$baseline") || fail "Cannot identify the original certificate directory."
+context=$(stat -c '%C' "$baseline" 2>/dev/null) || context=$DEFAULT_CONTEXT
+case "$context" in u:object_r:*) ;; *) context=$DEFAULT_CONTEXT ;; esac
+"$MODDIR/bin/certprep" "$baseline" "$CUSTOM_CERT_DIR" "$stage/cacerts" "$stage/manifest" 2>> "$LOG" ||
+    fail "Cannot prepare CA files; previous trust store unchanged. See module log."
+if [ -f "$active" ]; then
+    if [ "$mode" = reload ] && ! verify_view; then
+        fail "System CA view could not be verified; keep existing mounts and reboot."
+    fi
+    label_store "$stage/cacerts" || fail "Cannot label candidate certificates."
+    apply_in_place || fail "Cannot replace imported certificates."
+elif [ ! -s "$stage/manifest" ]; then
+    say "SKIP: No new CA certificates. No mount created."
+    exit 0
+else
+    if mounted_at "$target"; then
+        fail "Another mount already owns the CA directory; leaving it unchanged."
+    fi
+    alias=
+    if [ "$api" -ge 34 ]; then
+        for alternate in /apex/com.android.conscrypt@*/cacerts; do
+            same_dir "$target" "$alternate" || continue
+            mounted_at "$alternate" && fail "Another mount already owns the matching APEX CA directory."
+            alias="$alternate"
+            break
+        done
+    fi
+    if [ "$mode" = reload ]; then
+        pid=$(system_pid)
+        case "$pid" in ''|*[!0-9]*) fail "No system process view; reboot to apply." ;; esac
+        here=$(readlink /proc/self/ns/mnt) && there=$(readlink "/proc/$pid/ns/mnt") &&
+            [ -n "$here" ] && [ "$here" = "$there" ] ||
+            fail "First mount requires a reboot on this Android mount layout."
+    fi
+    # Save the original pool exactly once before mounting it elsewhere.
+    mkdir "$stage/stock" || fail "Cannot stage stock pool."
+    cp -pR "$target/." "$stage/stock/" || fail "Cannot snapshot the original CA pool."
+    [ ! -e "$stock" ] || rm -rf "$stock"
+    [ ! -e "$live" ] || rm -rf "$live"
+    mv "$stage/stock" "$stock" && label_store "$stage/cacerts" &&
+        mv "$stage/cacerts" "$live" || fail "Cannot finish staging."
+    if mounted_at "$target" || [ "$(id "$target")" != "$baseline_id" ]; then
+        fail "The original CA view changed during preparation; leaving it unchanged."
+    fi
+    mount -o bind "$live" "$target" || fail "Cannot mount the candidate store."
+    mounted_primary="$target"
+    if [ -n "$alias" ] && ! same_dir "$alias" "$live"; then
+        if mounted_at "$alias" || [ "$(id "$alias")" != "$baseline_id" ]; then
+            fail "The APEX CA alias changed during preparation."
+        fi
+        mount -o bind "$live" "$alias" || fail "Cannot mount the matching APEX alias."
+        mounted_alias="$alias"
+    fi
+    if [ "$mode" = reload ] && ! verify_view; then fail "New system view could not be verified; reboot to apply."; fi
+    mv -f "$stage/manifest" "$active" || fail "Cannot record the applied certificate list."
+    mounted_primary=
+    mounted_alias=
+fi
+if [ "$mode" = reload ]; then
+    say "OK: System certificate files updated. Reopen the target app; some layouts may still require reboot."
+else
+    say "OK: System certificate files staged."
+fi

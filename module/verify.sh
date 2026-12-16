@@ -2,7 +2,7 @@
 
 TMPDIR_FOR_VERIFY="$TMPDIR/.vunzip"
 
-mkdir "$TMPDIR_FOR_VERIFY"
+mkdir "$TMPDIR_FOR_VERIFY" || abort "Cannot create verification directory"
 
 abort_verify() {
     ui_print "*********************************************************"
@@ -33,10 +33,10 @@ do_extract() {
         hash_path="$TMPDIR_FOR_VERIFY/$file.sha256"
     fi
     
-    unzip $opts "$zip" "$file" -d "$dir" >&2
+    unzip $opts "$zip" "$file" -d "$dir" >&2 || abort_verify "Cannot extract $file"
     [ -f "$file_path" ] || abort_verify "$file not exists"
     
-    unzip $opts "$zip" "$file.sha256" -d "$TMPDIR_FOR_VERIFY" >&2
+    unzip $opts "$zip" "$file.sha256" -d "$TMPDIR_FOR_VERIFY" >&2 || abort_verify "Cannot extract $file.sha256"
     [ -f "$hash_path" ] || abort_verify "$file.sha256 not exists"
     
     (echo "$(cat "$hash_path")  $file_path" | sha256sum -c -s -) || abort_verify "Failed to verify $file"
